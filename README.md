@@ -174,6 +174,17 @@ BigChatBox pauses during combat and during timed competitive instances (M+, aren
 
 ---
 
+# 💬 Get in touch
+
+Feature ideas, bugs or just want to say hi? Open an issue or come by the Discord!
+
+[![GitHub: source and docs](https://img.shields.io/badge/GitHub-Source_and_docs-111111?style=for-the-badge&labelColor=555555&logo=github&logoColor=white)](https://github.com/DukulWoW/BigChatBox)
+[![Issues: bugs and ideas](https://img.shields.io/badge/Issues-Bugs_and_ideas-3355CC?style=for-the-badge&labelColor=555555&logo=github&logoColor=white)](https://github.com/DukulWoW/BigChatBox/issues/new/choose)
+[![Discord: join the community](https://img.shields.io/badge/Discord-Join_the_community-5865F2?style=for-the-badge&labelColor=555555&logo=discord&logoColor=white)](https://discord.gg/eDsQQkEPvU)
+[![Dukul.net: more addons](https://img.shields.io/badge/Dukul.net-More_addons-B8860B?style=for-the-badge&labelColor=555555)](https://dukul.net)
+
+---
+
 # 📄 License
 
 The source code is licensed under the [GNU General Public License v3](LICENSE): you may fork and share it, as long as your version is GPLv3 too.
