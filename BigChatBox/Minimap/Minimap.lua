@@ -107,6 +107,9 @@ if LDB then
         type = "launcher",
         icon = ICON_PATH,
         label = "BigChatBox",
+        -- The addon's folder name: broker bars that group by addon (XIV Databar) list it
+        -- under BigChatBox instead of "Other" (ALL-20).
+        tocname = "BigChatBox",
         OnClick = function(self, button)
             if button == "RightButton" then
                 ShowQuickMenu(self)
