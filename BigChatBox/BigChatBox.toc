@@ -82,6 +82,7 @@ Features\EmojiPicker.lua
 Features\ChannelHistory.lua
 Features\MultilineBox.lua
 Features\SkinSpike.lua
+Features\SpellProbe.lua
 
 # Minimap
 Minimap\Minimap.lua
