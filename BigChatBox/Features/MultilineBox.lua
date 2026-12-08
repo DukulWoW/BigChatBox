@@ -762,6 +762,15 @@ function BCB_OpenMultiline()
     mlFrame:Raise()
 end
 
+-- ALL-11 spike round 2: the skin spike's 255 switch (Features/SkinSpike.lua) hands the text
+-- over after BCB_OpenMultiline(). Remove with the spike, or keep for the 8.0 switch.
+function BCB.MultilineSetText(text)
+    if not mlEditBox then return end
+    text = text or ""
+    mlEditBox:SetText(text)
+    mlEditBox:SetCursorPosition(#text)
+end
+
 function BCB.CloseMultiline()
     if not mlFrame then return end
     mlFrame:Hide()

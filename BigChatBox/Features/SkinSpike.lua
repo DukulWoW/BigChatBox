@@ -20,6 +20,16 @@
 --       3. snippet expansion on send (EventRegistry "ChatFrame.OnEditBoxPreSendText",
 --          Blizzard's own hook for final edits; writes the text, never in lockdown)
 --     /bcbspike hooks off turns 1-3 off (after a reload) for an A/B test, and the position fight too.
+--   * Round 2 (2026-12-08), all behind the same hooks switch and BCB's own settings:
+--       4. dynamic width (BCB's dynamicWidth): the box grows with the text, also tried in lockdown
+--       5. channel menu: a click on the channel label opens BCB's menu, which picks the channel the
+--          way Blizzard's own chat menu does (ChatFrameUtil.OpenChat + SetChatType + UpdateHeader)
+--       6. keep open (BCB's keepOpen): Blizzard's box reopens after each send (OpenChat(nil))
+--       7. a snippet with a set channel is sent by BCB (BCB.SendDirect) and the box is emptied, so
+--          Blizzard sends nothing and its chat type is never touched; multi-line snippets likewise
+--       8. the 255 switch: at Blizzard's 255 limit the text moves into BCB's multi-line box with the
+--          box's chat type, whisper target and channel, and typing carries on there
+--     5-8 never run in lockdown. Every write is logged with the taint probes.
 --   * Position fight: when another chat addon (Pigeon, ...) moves the box, the spike logs who and
 --     puts it back next frame, with a brake (see POSITION FIGHT). Off by default (Dukul, 2026-11-16): /bcbspike fight on.
 --   * A log in BigChatBoxDB.spikeLog records lockdown changes, every send, taint probes
@@ -102,7 +112,9 @@ end
 local skin            -- our backdrop frame, child of ChatFrame1EditBox
 local counter         -- our counter font string
 local applied = false -- position applied at least once
-local stats = { presend = 0, expanded = 0, sends = 0, reanchor = 0, blocked = 0 }
+local stats = { presend = 0, expanded = 0, sends = 0, reanchor = 0, blocked = 0,
+                resize = 0, menu = 0, reopen = 0, snipsent = 0, switch255 = 0 }
+local DynWidth, MakeChannelButton   -- round 2, defined below (ApplyPosition / ApplyLook call them)
 
 local BLIZZ_TEXTURES = { "Left", "Right", "Mid", "FocusLeft", "FocusRight", "FocusMid" }
 
@@ -196,6 +208,7 @@ local function ApplyPosition()
     Raw(eb, "SetSize")(eb, BCB.frame:GetSize())
     ownMove = false
     eb:SetClampedToScreen(true)
+    if DynWidth then DynWidth(eb) end   -- keep a grown width through a re-apply
 end
 
 -- Out of lockdown only. Returns true when it touched the box.
@@ -233,6 +246,7 @@ local function ApplyLook(reason)
         counter:SetPoint("BOTTOMRIGHT", eb, "BOTTOMRIGHT", -8, 4)
         counter:SetText("")
     end
+    if HooksOn() and MakeChannelButton then MakeChannelButton(eb) end
 
     if not applied then Log("look", "applied (" .. reason .. ")") end
     applied = true
@@ -326,21 +340,213 @@ local function OnFocusChanged()
 end
 
 --------------------------------------------------------------------------------
--- HOOKS (all read-only except the pre-send snippet expansion)
+-- ROUND 2 (2026-12-08): dynamic width, channel menu, keep open, snippet channel, 255 switch
+--------------------------------------------------------------------------------
+local Open = function(...)   -- Blizzard's own opener; ChatFrame_OpenChat on an older client
+    local f = (ChatFrameUtil and ChatFrameUtil.OpenChat) or ChatFrame_OpenChat
+    return f and f(...)
+end
+
+-- 4. DYNAMIC WIDTH. Same rule as BCB.UpdateDynamicWidth (Editbox/Editbox.lua): the text's width plus
+-- room for the label and cursor, never under BCB's width, never over 80% of the screen. A size
+-- change only, no Lua state of Blizzard's, so it is tried in lockdown too; the log says whether the
+-- text could be read there (it may be a secret value) and whether the box grew (TESTING I25).
+local measureFS
+local lockdownResizeLogged = false
+DynWidth = function(eb)
+    if not BigChatBoxDB.dynamicWidth or not BCB.frame then return end
+    local baseW = BCB.frame:GetWidth()
+    local w = baseW
+    local text = eb:GetText()
+    local locked = InLockdown()
+    if IsSecret(text) then
+        if locked and not lockdownResizeLogged then
+            lockdownResizeLogged = true
+            Log("dynwidth", "lockdown: text is secret, no resize")
+        end
+        return
+    end
+    if text and text ~= "" then
+        if not measureFS then measureFS = UIParent:CreateFontString(nil, "OVERLAY"); measureFS:Hide() end
+        local f, s, fl = eb:GetFont()
+        if f then measureFS:SetFont(f, s, fl or "") end
+        measureFS:SetText(text)
+        local left = eb:GetTextInsets() or 0          -- Blizzard sets the left inset to the label's width
+        local ratio = eb:GetEffectiveScale() / UIParent:GetEffectiveScale()
+        local maxW = math.floor(UIParent:GetWidth() * 0.8 / ratio)
+        w = math.max(baseW, math.min((measureFS:GetStringWidth() or 0) + left + 40, maxW))
+    end
+    if math.abs(eb:GetWidth() - w) < 0.5 then return end
+    ownMove = true
+    Raw(eb, "SetWidth")(eb, w)
+    ownMove = false
+    stats.resize = stats.resize + 1
+    if locked and not lockdownResizeLogged then
+        lockdownResizeLogged = true
+        Log("dynwidth", string.format("lockdown: resized to %.0f (box %s)", w, tostring(eb:GetWidth())))
+    end
+end
+
+-- 5. CHANNEL MENU. An invisible button over Blizzard's channel label (ChatFrame1EditBoxHeader).
+-- The pick runs Blizzard's own chat-menu code path (ChatFrameMenuButtonMixin.SetChatTypeAttribute):
+-- OpenChat, SetChatType, SetChannelTarget, UpdateHeader. OpenChat(nil) keeps whatever is typed.
+-- Opened on mouse down: the click takes focus from the box, and Blizzard deactivates an empty box.
+local chanBtn
+
+local function PickChannel(chatType, channelId, label)
+    if InLockdown() then Say("the channel menu is off in lockdown."); return end
+    local eb = Open(nil) or ChatFrame1EditBox
+    if eb.SetChatType then eb:SetChatType(chatType) else eb:SetAttribute("chatType", chatType) end
+    if channelId then
+        if eb.SetChannelTarget then eb:SetChannelTarget(channelId) else eb:SetAttribute("channelTarget", channelId) end
+    end
+    if eb.UpdateHeader then eb:UpdateHeader() end
+    stats.menu = stats.menu + 1
+    C_Timer.After(0.2, function() Log("menu", label .. "; probes " .. TaintReport()) end)
+end
+
+local function ChannelMenu(owner, root)
+    root:CreateTitle("Channel")
+    local function Add(chatType, ok)
+        if not ok then return end
+        local label = _G["CHAT_MSG_" .. chatType] or chatType
+        root:CreateButton(label, function() PickChannel(chatType, nil, chatType) end)
+    end
+    local inHome, inInst = IsInGroup(LE_PARTY_CATEGORY_HOME), IsInGroup(LE_PARTY_CATEGORY_INSTANCE)
+    Add("SAY", true)
+    Add("YELL", true)
+    Add("PARTY", inHome)
+    Add("RAID", IsInRaid(LE_PARTY_CATEGORY_HOME))
+    Add("INSTANCE_CHAT", inInst)
+    Add("GUILD", IsInGuild())
+    Add("OFFICER", IsInGuild() and C_GuildInfo and C_GuildInfo.IsGuildOfficer and C_GuildInfo.IsGuildOfficer())
+    local list = { GetChannelList() }   -- id, name, disabled, ...
+    local first = true
+    for i = 1, #list, 3 do
+        local id, name, disabled = list[i], list[i + 1], list[i + 2]
+        if id and name and not disabled then
+            if first then root:CreateDivider(); first = false end
+            root:CreateButton(id .. ". " .. name, function() PickChannel("CHANNEL", id, "CHANNEL " .. id) end)
+        end
+    end
+end
+
+MakeChannelButton = function(eb)
+    if chanBtn or not (MenuUtil and MenuUtil.CreateContextMenu) then return end
+    local header = _G[eb:GetName() .. "Header"]
+    if not header then return end
+    chanBtn = CreateFrame("Button", nil, eb)
+    chanBtn:SetPoint("TOPLEFT", header, "TOPLEFT", -4, 4)
+    chanBtn:SetPoint("BOTTOMRIGHT", header, "BOTTOMRIGHT", 4, -4)
+    chanBtn:SetFrameLevel(eb:GetFrameLevel() + 2)
+    chanBtn:SetScript("OnMouseDown", function(self)
+        if InLockdown() then Say("the channel menu is off in lockdown."); return end
+        MenuUtil.CreateContextMenu(self, ChannelMenu)
+    end)
+    chanBtn:SetScript("OnEnter", function() header:SetAlpha(0.7) end)
+    chanBtn:SetScript("OnLeave", function() header:SetAlpha(1) end)
+end
+
+-- 6. KEEP OPEN. Blizzard closes the box after every send (ClearChat); reopen it next frame the way
+-- the Enter key does. Escape still closes it. Out of lockdown only.
+local reopenPending = false
+local function ReopenSoon()
+    if not BigChatBoxDB.keepOpen or reopenPending then return end
+    reopenPending = true
+    C_Timer.After(0, function()
+        reopenPending = false
+        if InLockdown() then Log("keepopen", "lockdown: not reopened"); return end
+        Open(nil)
+        stats.reopen = stats.reopen + 1
+        C_Timer.After(0.2, function() Log("keepopen", "reopened; probes " .. TaintReport()) end)
+    end)
+end
+
+-- 7. SNIPPET CHANNEL. Sends the snippet itself, like the own box does (Editbox/SendMessage.lua), and
+-- empties Blizzard's box so its SendText sends nothing. Still inside the Enter key press, so
+-- SAY / YELL keep their hardware event.
+local function SendSnippetOurselves(eb, out, channel)
+    local chatType = eb:GetAttribute("chatType") or "SAY"
+    local target   = eb:GetAttribute("tellTarget")
+    local chan     = eb.GetChannelTarget and eb:GetChannelTarget() or eb:GetAttribute("channelTarget")
+    if channel and channel ~= "anywhere" then
+        local num = channel:match("^channel_(%d+)$")
+        if num then
+            chatType, chan, target = "CHANNEL", tonumber(num), nil
+        elseif BCB.SNIPPET_CHANNEL_MAP and BCB.SNIPPET_CHANNEL_MAP[channel] then
+            chatType, chan, target = BCB.SNIPPET_CHANNEL_MAP[channel], nil, nil
+        end
+    end
+    if chatType == "RAID" and not IsInRaid(LE_PARTY_CATEGORY_HOME) then
+        if IsInGroup(LE_PARTY_CATEGORY_INSTANCE) then chatType = "INSTANCE_CHAT"
+        elseif IsInGroup(LE_PARTY_CATEGORY_HOME) then chatType = "PARTY" end
+    end
+    local lines = 0
+    for line in (out .. "\n"):gmatch("([^\n]*)\n") do
+        if line:find("%S") then
+            BCB.SendDirect(line:sub(1, 255), chatType, target, chan)
+            lines = lines + 1
+        end
+    end
+    eb:SetText("")
+    stats.snipsent = stats.snipsent + 1
+    Log("presend", string.format("snippet sent by BCB to %s, %d line(s)", chatType, lines))
+    ReopenSoon()
+end
+
+-- 8. THE 255 SWITCH. Blizzard's box stops at 255 bytes. At the limit, hand the text and the box's
+-- channel to the multi-line box (it reads them from BCB's own box, BCB.editBox, a BCB frame) and
+-- empty Blizzard's box, which Blizzard then deactivates when focus moves (it does so for an empty box).
+local origOpenMultiline   -- BCB_OpenMultiline before DisableOwnBox; set there
+local switching = false
+
+local function Switch255(eb, text)
+    if switching or not origOpenMultiline or BigChatBoxDB.multilineEnabled == false then return end
+    if InLockdown() or not eb:HasFocus() then return end
+    local limit = (eb.GetMaxLetters and eb:GetMaxLetters()) or 255
+    if limit <= 0 then limit = 255 end
+    if #text < limit then return end
+    switching = true
+    local own = BCB.editBox
+    local chatType = eb:GetAttribute("chatType") or "SAY"
+    own:SetAttribute("chatType", chatType)
+    own:SetAttribute("tellTarget", eb:GetAttribute("tellTarget"))
+    local chan = eb:GetAttribute("channelTarget")
+    if chan ~= nil then chan = (GetChannelName(chan)) end   -- a name or an index -> the local id
+    own:SetAttribute("channelTarget", chan)
+    eb:SetText("")
+    origOpenMultiline()
+    if BCB.MultilineSetText then BCB.MultilineSetText(text) end
+    switching = false
+    stats.switch255 = stats.switch255 + 1
+    Say("over 255 characters: carried on in the multi-line box.")
+    C_Timer.After(0.2, function() Log("switch255", chatType .. ", len " .. #text .. "; probes " .. TaintReport()) end)
+end
+
+--------------------------------------------------------------------------------
+-- HOOKS (all read-only except the pre-send snippet expansion and round 2's 5-8)
 --------------------------------------------------------------------------------
 local function OnTextChanged(eb)
-    if not counter then return end
     local text = eb:GetText()
-    if IsSecret(text) then counter:SetText("?"); return end
-    local n = text and #text or 0
-    counter:SetText(n > 0 and (n .. "/255") or "")
-    if n >= 240 then counter:SetTextColor(1, 0.3, 0.3) else counter:SetTextColor(0.6, 0.6, 0.6) end
+    if DynWidth then DynWidth(eb) end
+    if IsSecret(text) then
+        if counter then counter:SetText("?") end
+        return
+    end
+    text = text or ""
+    if counter then
+        local n = #text
+        counter:SetText(n > 0 and (n .. "/255") or "")
+        if n >= 240 then counter:SetTextColor(1, 0.3, 0.3) else counter:SetTextColor(0.6, 0.6, 0.6) end
+    end
+    Switch255(eb, text)
 end
 
 local function OnAddHistoryLine(eb, text)
     stats.sends = stats.sends + 1
     local desc = IsSecret(text) and "secret" or (text and ("len " .. #text) or "nil")
     Log("send", desc .. "; probes " .. TaintReport())
+    if eb == ChatFrame1EditBox then ReopenSoon() end
 end
 
 local spikeOwner = {}
@@ -350,11 +556,15 @@ local function OnPreSendText(_, eb)
     if InLockdown() then Log("presend", "lockdown: no expansion"); return end
     local text = eb:GetText()
     if IsSecret(text) or not text or text == "" or not BCB.ExpandSnippets then return end
-    local out = BCB.ExpandSnippets(text)
+    local out, channel = BCB.ExpandSnippets(text)
     if out == text then return end
     if out == nil then
         eb:SetText("")   -- throttled or blocked: Blizzard's SendText then sends nothing
         Log("presend", "snippet blocked")
+        return
+    end
+    if (channel and channel ~= "anywhere") or out:find("\n", 1, true) then
+        SendSnippetOurselves(eb, out, channel)
         return
     end
     if #out > 255 then Log("presend", "snippet cut to 255 (was " .. #out .. ")") end
@@ -385,7 +595,8 @@ local function DisableOwnBox()
     BCB.SyncChatTypeToBlizzard = noop
     BCB._useBlizzardChat = true   -- the ChatFrame_OpenChat hook bails on this
     BCB_UseBlizzardChat = function() Say("Ctrl+Enter is off in the skin spike: Enter already opens Blizzard's box.") end
-    BCB_OpenMultiline   = function() Say("The multi-line box is off in the skin spike.") end
+    -- Round 2: the multi-line box is back (the 255 switch opens it); keep the real opener for it
+    origOpenMultiline = BCB_OpenMultiline
 end
 
 --------------------------------------------------------------------------------
@@ -476,6 +687,9 @@ local function Status()
     Say(string.format("sends=%d presend=%d expanded=%d reanchor=%d blocked=%d moved=%d putback=%d gaveup=%s",
         stats.sends, stats.presend, stats.expanded, stats.reanchor, stats.blocked,
         stats.moved or 0, stats.putback or 0, tostring(gaveUp)))
+    Say(string.format("round 2: resize=%d menu=%d reopen=%d snipsent=%d switch255=%d (dynamicWidth=%s keepOpen=%s multiline=%s)",
+        stats.resize, stats.menu, stats.reopen, stats.snipsent, stats.switch255,
+        tostring(BigChatBoxDB.dynamicWidth), tostring(BigChatBoxDB.keepOpen), tostring(BigChatBoxDB.multilineEnabled ~= false)))
     local names = {}
     for name in pairs(movers) do names[#names + 1] = name end
     if #names > 0 then Say("moved by: " .. table.concat(names, ", ")) end
