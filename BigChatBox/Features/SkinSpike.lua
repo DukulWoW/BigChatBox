@@ -712,7 +712,8 @@ SlashCmdList["BCBSPIKE"] = function(msg)
         gaveUp = false
         Log("toggle", "fight " .. arg)
         Say("position fight " .. arg)
-        if arg == "on" and not InLockdown() then ApplyPosition() end
+        -- Only with the spike on: normal mode never touches Blizzard's box (review 2026-12-09).
+        if arg == "on" and BCB.SkinSpikeActive() and not InLockdown() then ApplyPosition() end
     elseif cmd == "status" then
         Status()
     elseif cmd == "log" then
